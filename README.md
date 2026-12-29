@@ -1,66 +1,83 @@
-*This project has been created as part of the 42 curriculum by mugenan.*
-
 # Inception
 
-## Description
+A WordPress site that runs in three Docker containers, each built from its own Dockerfile on plain Debian: NGINX, WordPress with PHP-FPM, and MariaDB. No ready-made application images are used.
 
-Inception is a system administration project that sets up a small, secure web infrastructure using Docker and Docker Compose. The goal is to deploy a WordPress website backed by MariaDB, served through NGINX over TLS, with each service running in its own dedicated container built from a custom Dockerfile — no pre-built images from Docker Hub (aside from the Alpine/Debian base).
+A 42 project by [@msgenan](https://github.com/msgenan).
 
-The infrastructure consists of:
-- **NGINX** — the only entrypoint to the infrastructure, exposed on port 443 with TLSv1.2/TLSv1.3.
-- **WordPress + PHP-FPM** — the application layer, automatically installed and configured via WP-CLI.
-- **MariaDB** — the database layer, storing WordPress data.
+## What is in it
 
-Data persistence is handled through Docker named volumes stored on the host under `/home/mugenan/data`, and all services communicate over a dedicated Docker bridge network.
+- **NGINX** is the only way in: port 443, TLS 1.2 and 1.3 only, with a certificate made on the first start
+- **WordPress** installs and configures itself with WP-CLI, with an administrator and a second user
+- **MariaDB** creates its database and user on the first start
+- The site and the database are kept in volumes, so they survive a restart or a rebuild
+- Passwords are Docker secrets, never environment variables and never in the repository
 
-## Instructions
+```
+browser ── 443, TLS ──> nginx ── 9000 ──> wordpress ── 3306 ──> mariadb
+                          └── site files ──┘                └── database files
+```
 
-### Requirements
-- A Linux virtual machine (Debian 12 "bookworm" recommended)
-- Docker and Docker Compose plugin installed
-- `make` installed
+## Run it
 
-### Setup
-1. Clone this repository onto your VM.
-2. Create the `secrets/` folder at the project root with the following files (git-ignored, not included in the repo):
-   - `db_password.txt`
-   - `db_root_password.txt`
-   - `credentials.txt` (containing `WP_ADMIN_PASSWORD=...` and `WP_USER_PASSWORD=...`)
-3. Create `srcs/.env` with the required variables (domain name, database name/user, WordPress usernames/emails).
-4. Add `127.0.0.1 mugenan.42.fr` (or your VM's IP) to your host machine's `/etc/hosts` file.
-5. Run: make
-6. Visit `https://mugenan.42.fr` in your browser.
+You need a Linux machine (Debian 12 was used) with Docker, the Compose plugin and `make`.
 
-See `USER_DOC.md` and `DEV_DOC.md` for detailed usage and development instructions.
+1. Clone the repository:
 
-## Project Description & Design Choices
+   ```sh
+   git clone https://github.com/msgenan/42Cursus-inception.git
+   cd 42Cursus-inception
+   ```
 
-### Virtual Machines vs Docker
-A virtual machine virtualizes an entire hardware stack, including its own kernel, which makes it heavier to run and slower to start. Docker containers share the host's kernel and only isolate the process, filesystem, and network at the OS level, making them much lighter and faster to start and stop. This project uses one VM to host Docker itself (as required by the subject), and Docker to isolate each service (NGINX, WordPress, MariaDB) without the overhead of running three separate full virtual machines.
+2. Create the files that are kept out of git:
 
-### Secrets vs Environment Variables
-Environment variables passed through `.env` are visible via `docker inspect` and can leak into logs or crash reports, so they are only used for non-sensitive configuration (domain name, database name, usernames). Docker secrets, on the other hand, mount sensitive values (passwords) as read-only files inside `/run/secrets/` at runtime, without ever exposing them as inspectable environment variables. This project stores all passwords as Docker secrets and reads them from disk inside each initialization script.
+   | File | Content |
+   |---|---|
+   | `secrets/db_password.txt` | Password of the WordPress database user |
+   | `secrets/db_root_password.txt` | MariaDB root password |
+   | `secrets/credentials.txt` | `WP_ADMIN_PASSWORD=...` and `WP_USER_PASSWORD=...`, one per line |
+   | `srcs/.env` | Domain, database name, user names and emails; there is an example in [DEV_DOC.md](DEV_DOC.md) |
 
-### Docker Network vs Host Network
-Using `network: host` would remove all network isolation between the container and the host machine, exposing every port a service opens directly to the host and bypassing Docker's internal DNS resolution between containers. Instead, this project defines a custom bridge network (`inception_network`) where each container can reach the others by service name (e.g., WordPress connects to `mariadb:3306`), and only NGINX's port 443 is published to the host.
+3. Point the domain to the machine by adding `127.0.0.1 mugenan.42.fr` to `/etc/hosts`.
 
-### Docker Volumes vs Bind Mounts
-Bind mounts tie a container directly to a specific path on the host filesystem, which is fragile across environments and depends on host-specific permissions. Named volumes are managed by Docker itself and are more portable. This project uses named volumes (`mariadb_data`, `wordpress_data`) configured with a local bind-mount driver option so that their data physically lives under `/home/mugenan/data`, satisfying both the "named volume" requirement and the "data must be visible on the host" requirement.
+4. Run `make` and open `https://mugenan.42.fr`. The browser warns about the certificate because it is self-signed.
+
+Data is stored in `/home/mugenan/data`, and your user must be able to create that folder. To use another one, change it in the `Makefile` and in `srcs/docker-compose.yml` before running `make`.
+
+| Command | Effect |
+|---|---|
+| `make` | Build and start everything |
+| `make stop` / `make start` | Pause and continue |
+| `make down` | Remove the containers, keep the data |
+| `make fclean` | Remove everything, including the data |
+
+## How it works
+
+- **First start and later starts.** Each container begins with a script that checks whether its data already exists. If not, it sets it up; then it starts the service as the container's main process, so Docker sees when it stops.
+- **Order.** WordPress waits for MariaDB's health check, which asks over the network. The temporary server used during setup has no network, so it is never mistaken for a ready database.
+- **Network.** The containers find each other by name on a private network. Only port 443 is open to the outside.
+
+## Design choices
+
+| Choice | Instead of | Why |
+|---|---|---|
+| Containers | A virtual machine per service | They share the host's kernel, so they are lighter and start faster |
+| Docker secrets | Environment variables | Variables show up in `docker inspect` and can leak into logs; secrets are mounted as files under `/run/secrets` and do not show up there |
+| A bridge network | The host network | The services stay isolated, and only the chosen port is published |
+| Named volumes | Plain bind mounts | Docker manages them by name, while the data still sits in a known folder on the host |
+
+## Code
+
+```
+srcs/docker-compose.yml              services, network, volumes, secrets
+srcs/requirements/nginx              TLS and forwarding to PHP
+srcs/requirements/wordpress          PHP-FPM and WP-CLI
+srcs/requirements/mariadb            the database
+USER_DOC.md                          using and checking the site
+DEV_DOC.md                           setup, volumes, changing things
+```
 
 ## Resources
 
-- [Docker documentation](https://docs.docker.com/)
-- [Docker Compose documentation](https://docs.docker.com/compose/)
-- [WP-CLI documentation](https://wp-cli.org/)
-- [NGINX documentation](https://nginx.org/en/docs/)
-- [MariaDB documentation](https://mariadb.com/kb/en/documentation/)
-- [Docker secrets documentation](https://docs.docker.com/engine/swarm/secrets/)
+The official documentation of [Docker](https://docs.docker.com/), [Compose](https://docs.docker.com/compose/), [WP-CLI](https://wp-cli.org/), [NGINX](https://nginx.org/en/docs/) and [MariaDB](https://mariadb.com/kb/en/documentation/).
 
-### AI Usage
-AI (Claude) was used throughout this project as a learning and debugging assistant:
-- Explaining Docker concepts (PID 1, named volumes vs bind mounts, secrets vs environment variables) before implementation.
-- Reviewing and debugging Dockerfiles and initialization scripts (e.g., diagnosing why MariaDB's data directory was pre-populated at build time, and why PHP-FPM required a TCP listener instead of a Unix socket).
-- Assisting with VirtualBox/VM networking troubleshooting (bridged adapter instability, NAT + port forwarding setup).
-- Reviewing the Makefile structure and the docker-compose.yml configuration.
-
-All AI-suggested code was tested, understood, and manually verified (via container logs, database queries, and browser testing) before being committed.
+AI (Claude) was used to explain Docker concepts, to review the Dockerfiles, scripts and Makefile, and to track down virtual machine networking problems. Every suggestion was tested and understood before it was committed.
